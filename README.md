@@ -13,7 +13,7 @@ It adapts the ideas and theme assets from [`ryparker/claude-code-sounds`](https:
 - `/sounds status` for quick diagnostics
 - do-not-disturb support for:
   - meeting apps (Zoom, Teams, Webex, FaceTime)
-  - Google Workspace or Fellow meeting integration when available
+  - Google Calendar meeting integration (Google Workspace) when available
   - night mute after a chosen hour
 
 ## Install
@@ -80,7 +80,7 @@ Runtime config is stored in:
 ## Notes
 
 - Playback currently uses macOS `afplay`.
-- Meeting-aware DND is optional; `pi-sounds` will use Google Workspace or Fellow when either one is already available in Pi.
+- Meeting-aware DND is optional; `pi-sounds` uses Google Calendar (Google Workspace) when it is available in Pi.
 
 ## License
 

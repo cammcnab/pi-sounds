@@ -12,18 +12,6 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { execFile, spawn } from "node:child_process";
 
-type FellowAuthModule = {
-  getToken: () => Promise<string>;
-};
-
-type FellowMcpModule = {
-  callTool: (
-    name: string,
-    args: Record<string, unknown>,
-    token: string,
-  ) => Promise<{ content?: Array<{ text?: string }> }>;
-};
-
 type GworkspaceClientCredentials = {
   clientId: string;
   clientSecret: string;
@@ -74,8 +62,8 @@ type SoundConfig = {
   volume: number;
   dndEnabled: boolean;
   dndProcesses: string[];
-  fellowDndEnabled: boolean;
-  fellowLeadMinutes: number;
+  meetingDndEnabled: boolean;
+  meetingLeadMinutes: number;
   nightMuteEnabled: boolean;
   muteAfterHour: number;
 };
@@ -97,7 +85,6 @@ const INSTANCES_DIR = path.join(SOUND_ROOT, "instances");
 const INSTANCE_FILE = path.join(INSTANCES_DIR, `${process.pid}.json`);
 const PI_AGENT_DIR = path.join(os.homedir(), ".pi", "agent");
 const GIT_PACKAGES_DIR = path.join(PI_AGENT_DIR, "git");
-const MAIN_EXTENSIONS_FELLOW_DIR = path.join(PI_AGENT_DIR, "extensions", "fellow");
 const MAIN_EXTENSIONS_GWORKSPACE_DIR = path.join(PI_AGENT_DIR, "extensions", "gworkspace");
 const DEFAULT_DND_PROCESSES = ["zoom.us", "Zoom", "Microsoft Teams", "Teams", "Webex", "FaceTime"];
 const DEFAULT_CONFIG: SoundConfig = {
@@ -106,14 +93,14 @@ const DEFAULT_CONFIG: SoundConfig = {
   volume: 0.2,
   dndEnabled: true,
   dndProcesses: DEFAULT_DND_PROCESSES,
-  fellowDndEnabled: true,
-  fellowLeadMinutes: 2,
+  meetingDndEnabled: true,
+  meetingLeadMinutes: 2,
   nightMuteEnabled: true,
   muteAfterHour: 21,
 };
 const MIN_PLAY_GAP_MS = 150;
 const DND_CACHE_MS = 10000;
-const FELLOW_DND_CACHE_MS = 15000;
+const MEETING_DND_CACHE_MS = 15000;
 const MAX_MEETING_DURATION_MS = 6 * 60 * 60 * 1000;
 const NIGHT_MUTE_UNTIL_HOUR = 7;
 
@@ -126,12 +113,6 @@ let lastGworkspaceMeetingActive = false;
 let lastGworkspaceMeetingCount = 0;
 let lastGworkspaceDndError: string | undefined;
 let lastGworkspaceAvailable = false;
-let lastFellowMeetingActive = false;
-let lastFellowMeetingCount = 0;
-let lastFellowDndError: string | undefined;
-let lastFellowAvailable = false;
-let fellowAuthModulePromise: Promise<FellowAuthModule> | undefined;
-let fellowMcpModulePromise: Promise<FellowMcpModule> | undefined;
 let gworkspaceAuthModulePromise: Promise<GworkspaceAuthModule> | undefined;
 let lastDashboardIndex = 0;
 let localThemeOverride: string | undefined;
@@ -152,14 +133,16 @@ function normalizeProcessList(value: unknown): string[] {
 }
 
 function normalizeConfig(value: Partial<SoundConfig> | null | undefined): SoundConfig {
+  // Pre-Dec. 2026 configs used fellow* keys (Fellow was retired; meeting DND is Google Calendar only).
+  const legacy = value as { fellowDndEnabled?: boolean; fellowLeadMinutes?: number } | null | undefined;
   return {
     enabled: value?.enabled ?? DEFAULT_CONFIG.enabled,
     theme: value?.theme?.trim() || DEFAULT_CONFIG.theme,
     volume: clampVolume(value?.volume ?? DEFAULT_CONFIG.volume),
     dndEnabled: value?.dndEnabled ?? DEFAULT_CONFIG.dndEnabled,
     dndProcesses: normalizeProcessList(value?.dndProcesses),
-    fellowDndEnabled: value?.fellowDndEnabled ?? DEFAULT_CONFIG.fellowDndEnabled,
-    fellowLeadMinutes: Math.max(0, Math.min(30, Number(value?.fellowLeadMinutes ?? DEFAULT_CONFIG.fellowLeadMinutes) || DEFAULT_CONFIG.fellowLeadMinutes)),
+    meetingDndEnabled: value?.meetingDndEnabled ?? legacy?.fellowDndEnabled ?? DEFAULT_CONFIG.meetingDndEnabled,
+    meetingLeadMinutes: Math.max(0, Math.min(30, Number(value?.meetingLeadMinutes ?? legacy?.fellowLeadMinutes ?? DEFAULT_CONFIG.meetingLeadMinutes) || DEFAULT_CONFIG.meetingLeadMinutes)),
     nightMuteEnabled: value?.nightMuteEnabled ?? DEFAULT_CONFIG.nightMuteEnabled,
     muteAfterHour: Math.max(0, Math.min(23, Number(value?.muteAfterHour ?? DEFAULT_CONFIG.muteAfterHour) || 0)),
   };
@@ -484,27 +467,6 @@ async function isProcessDndActive(config: SoundConfig): Promise<boolean> {
   }
 }
 
-function localDateString(date: Date): string {
-  const year = date.getFullYear();
-  const month = String(date.getMonth() + 1).padStart(2, "0");
-  const day = String(date.getDate()).padStart(2, "0");
-  return `${year}-${month}-${day}`;
-}
-
-function extractMeetingsFromText(text: string): MeetingWindow[] {
-  const trimmed = text.trim();
-  const match = trimmed.match(/>(\[.*\])<\//s);
-  const jsonText = match?.[1] ?? (trimmed.startsWith("[") ? trimmed : "");
-  if (!jsonText) return [];
-
-  try {
-    const parsed = JSON.parse(jsonText);
-    return Array.isArray(parsed) ? (parsed as MeetingWindow[]) : [];
-  } catch {
-    return [];
-  }
-}
-
 function isActiveMeeting(meeting: MeetingWindow, now: Date, leadMinutes: number): boolean {
   if (!meeting.start_time || !meeting.end_time) return false;
 
@@ -522,7 +484,7 @@ function isActiveMeeting(meeting: MeetingWindow, now: Date, leadMinutes: number)
 }
 
 async function discoverExtensionModuleCandidates(extensionName: string, fileName: string): Promise<string[]> {
-  const mainExtensionDir = extensionName === "fellow" ? MAIN_EXTENSIONS_FELLOW_DIR : MAIN_EXTENSIONS_GWORKSPACE_DIR;
+  const mainExtensionDir = MAIN_EXTENSIONS_GWORKSPACE_DIR;
   const candidates = [path.join(mainExtensionDir, fileName)];
 
   try {
@@ -556,13 +518,6 @@ async function importFirstAvailableModule<T>(moduleName: string, candidatePaths:
   }
 
   throw new Error(`Unable to load ${moduleName} module from known locations:\n${errors.join("\n")}`);
-}
-
-async function loadFellowModules(): Promise<{ auth: FellowAuthModule; mcp: FellowMcpModule }> {
-  fellowAuthModulePromise ??= discoverExtensionModuleCandidates("fellow", "auth.ts").then((paths) => importFirstAvailableModule<FellowAuthModule>("Fellow auth", paths));
-  fellowMcpModulePromise ??= discoverExtensionModuleCandidates("fellow", "mcp.ts").then((paths) => importFirstAvailableModule<FellowMcpModule>("Fellow MCP", paths));
-  const [auth, mcp] = await Promise.all([fellowAuthModulePromise, fellowMcpModulePromise]);
-  return { auth, mcp };
 }
 
 async function loadGworkspaceAuthModule(): Promise<GworkspaceAuthModule> {
@@ -720,7 +675,7 @@ async function isGworkspaceMeetingDndActive(config: SoundConfig): Promise<boolea
     lastGworkspaceAvailable = true;
     lastGworkspaceMeetingCount = meetings.length;
     lastGworkspaceDndError = undefined;
-    lastGworkspaceMeetingActive = meetings.some((meeting) => isActiveMeeting(meeting, now, config.fellowLeadMinutes));
+    lastGworkspaceMeetingActive = meetings.some((meeting) => isActiveMeeting(meeting, now, config.meetingLeadMinutes));
     return lastGworkspaceMeetingActive;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -740,57 +695,16 @@ async function isGworkspaceMeetingDndActive(config: SoundConfig): Promise<boolea
   }
 }
 
-async function isFellowMeetingDndActive(config: SoundConfig): Promise<boolean> {
-  try {
-    const { auth, mcp } = await loadFellowModules();
-    const token = await auth.getToken();
-    const today = localDateString(new Date());
-    const result = await mcp.callTool(
-      "search_meetings",
-      { from_date: today, to_date: today, user_has_calendar_event: true },
-      token,
-    );
-
-    const text = result.content?.map((item: { text?: string }) => item.text ?? "").join("\n") ?? "";
-    const meetings = extractMeetingsFromText(text);
-    lastFellowAvailable = true;
-    lastFellowMeetingCount = meetings.length;
-    lastFellowDndError = undefined;
-    lastFellowMeetingActive = meetings.some((meeting) => isActiveMeeting(meeting, new Date(), config.fellowLeadMinutes));
-    return lastFellowMeetingActive;
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    if ((error instanceof Error && error.name === "NoTokenError") || message.includes("Unable to load Fellow")) {
-      lastFellowAvailable = false;
-      lastFellowMeetingActive = false;
-      lastFellowMeetingCount = 0;
-      lastFellowDndError = undefined;
-      return false;
-    }
-
-    lastFellowAvailable = true;
-    lastFellowMeetingCount = 0;
-    lastFellowDndError = message;
-    lastFellowMeetingActive = false;
-    return false;
-  }
-}
-
 async function isMeetingDndActive(config: SoundConfig): Promise<boolean> {
-  if (!config.fellowDndEnabled) return false;
+  if (!config.meetingDndEnabled) return false;
 
   const now = Date.now();
-  if (now - lastMeetingCheckAt < FELLOW_DND_CACHE_MS) {
+  if (now - lastMeetingCheckAt < MEETING_DND_CACHE_MS) {
     return lastMeetingDndActive;
   }
 
   lastMeetingCheckAt = now;
-  const [gworkspaceActive, fellowActive] = await Promise.all([
-    isGworkspaceMeetingDndActive(config),
-    isFellowMeetingDndActive(config),
-  ]);
-
-  lastMeetingDndActive = gworkspaceActive || fellowActive;
+  lastMeetingDndActive = await isGworkspaceMeetingDndActive(config);
   return lastMeetingDndActive;
 }
 
@@ -951,18 +865,16 @@ function formatDndStatus(config: SoundConfig, meetingActive: boolean, processAct
     `theme=${config.theme}`,
     `volume=${Math.round(config.volume * 100)}%`,
     `nightMute=${config.nightMuteEnabled ? "on" : "off"}${config.nightMuteEnabled ? ` (active=${isNightMuteActive(config) ? "yes" : "no"}, from=${formatHourLabel(config.muteAfterHour)}, until=${formatHourLabel(NIGHT_MUTE_UNTIL_HOUR)})` : ""}`,
-    `meetingDnd=${config.fellowDndEnabled ? "on" : "off"}${config.fellowDndEnabled ? ` (active=${meetingActive ? "yes" : "no"}, buffer=${config.fellowLeadMinutes}m)` : ""}`,
+    `meetingDnd=${config.meetingDndEnabled ? "on" : "off"}${config.meetingDndEnabled ? ` (active=${meetingActive ? "yes" : "no"}, buffer=${config.meetingLeadMinutes}m)` : ""}`,
     `meetingAppsDnd=${config.dndEnabled ? "on" : "off"}${config.dndEnabled ? ` (active=${processActive ? "yes" : "no"})` : ""}`,
     `gworkspace=${!lastGworkspaceAvailable ? "unavailable" : lastGworkspaceDndError ? `error: ${lastGworkspaceDndError}` : `ok (active=${lastGworkspaceMeetingActive ? "yes" : "no"}, events=${lastGworkspaceMeetingCount})`}`,
-    `fellow=${!lastFellowAvailable ? "unavailable" : lastFellowDndError ? `error: ${lastFellowDndError}` : `ok (active=${lastFellowMeetingActive ? "yes" : "no"}, meetings=${lastFellowMeetingCount})`}`,
-    `meetingRefresh=${FELLOW_DND_CACHE_MS / 1000}s`,
+    `meetingRefresh=${MEETING_DND_CACHE_MS / 1000}s`,
   ].join("\n");
 }
 
 function formatMeetingProvidersSummary(): string {
   const providers: string[] = [];
   if (lastGworkspaceAvailable && !lastGworkspaceDndError) providers.push("GCal ✓");
-  if (lastFellowAvailable && !lastFellowDndError) providers.push("Fellow ✓");
   return providers.length > 0 ? ` • ${providers.join(" • ")}` : "";
 }
 
@@ -990,7 +902,7 @@ function formatMeetingAppsSupport(processes: string[]): string {
 
 type SoundsDashboardView = "main" | "theme" | "localTheme" | "volume" | "lead" | "muteAfter" | "test" | "status";
 
-type MainDashboardAction = "theme" | "localTheme" | "volume" | "enabled" | "dnd" | "lead" | "fellowDnd" | "processDnd" | "nightMute" | "muteAfter" | "test" | "status";
+type MainDashboardAction = "theme" | "localTheme" | "volume" | "enabled" | "dnd" | "lead" | "meetingDnd" | "processDnd" | "nightMute" | "muteAfter" | "test" | "status";
 
 type HookColumn = {
   key: SoundCategory;
@@ -1073,9 +985,9 @@ function buildMainDashboardItems(config: SoundConfig, meetingActive: boolean, pr
         : `Using ${formatThemeLabel(config.theme)} • Enter: Override this Pi instance`,
     },
     { value: "test", label: "Assign sounds", description: "Enter: Open the assignment grid • Space: Play a random sound" },
-    { value: "dnd", label: `DND: ${config.dndEnabled || config.fellowDndEnabled || config.nightMuteEnabled ? "on" : "off"}`, description: "Space: Toggle all automatic muting" },
-    { value: "fellowDnd", label: `  ├─ Meeting DND: ${config.fellowDndEnabled ? "on" : "off"}`, description: `Space: Toggle meeting muting • Status: ${meetingActive ? "active" : "idle"}` },
-    { value: "lead", label: `  ├─ Meeting buffer: ${config.fellowLeadMinutes}m`, description: "←→: Adjust quickly • Enter: Choose a buffer" },
+    { value: "dnd", label: `DND: ${config.dndEnabled || config.meetingDndEnabled || config.nightMuteEnabled ? "on" : "off"}`, description: "Space: Toggle all automatic muting" },
+    { value: "meetingDnd", label: `  ├─ Meeting DND: ${config.meetingDndEnabled ? "on" : "off"}`, description: `Space: Toggle meeting muting • Status: ${meetingActive ? "active" : "idle"}` },
+    { value: "lead", label: `  ├─ Meeting buffer: ${config.meetingLeadMinutes}m`, description: "←→: Adjust quickly • Enter: Choose a buffer" },
     { value: "processDnd", label: `  ├─ Meeting apps DND: ${config.dndEnabled ? "on" : "off"}`, description: `${processActive ? "Space: Toggle • Status: Active now • " : "Space: Toggle • "}Watches ${formatMeetingAppsSupport(config.dndProcesses)}` },
     { value: "nightMute", label: `  ├─ Night mute: ${config.nightMuteEnabled ? "on" : "off"}`, description: `Space: Toggle • Mutes from ${formatHourLabel(config.muteAfterHour)} until ${formatHourLabel(NIGHT_MUTE_UNTIL_HOUR)}` },
     { value: "muteAfter", label: `  └─ Mute after: ${formatHourLabel(config.muteAfterHour)}`, description: "←→: Adjust quickly • Enter: Choose an hour" },
@@ -1091,7 +1003,7 @@ async function showSoundsDashboard(ctx: any, config: SoundConfig, meetingActive:
     let mainIndex = lastDashboardIndex;
     let themeIndex = 0;
     let volumeIndex = Math.max(0, QUICK_VOLUME_STEPS.findIndex((step) => step === currentConfig.volume));
-    let leadIndex = Math.max(0, QUICK_LEAD_STEPS.findIndex((step) => step === currentConfig.fellowLeadMinutes));
+    let leadIndex = Math.max(0, QUICK_LEAD_STEPS.findIndex((step) => step === currentConfig.meetingLeadMinutes));
     let muteAfterIndex = Math.max(0, QUICK_MUTE_AFTER_HOURS.findIndex((hour) => hour === currentConfig.muteAfterHour));
     let assignRows: AssignSoundRow[] = [];
     let assignThemeDraft: ThemeJson | null = null;
@@ -1141,7 +1053,7 @@ async function showSoundsDashboard(ctx: any, config: SoundConfig, meetingActive:
     const persistConfig = async (nextConfig: SoundConfig, refreshDnd = false) => {
       currentConfig = nextConfig;
       volumeIndex = Math.max(0, QUICK_VOLUME_STEPS.findIndex((step) => step === currentConfig.volume));
-      leadIndex = Math.max(0, QUICK_LEAD_STEPS.findIndex((step) => step === currentConfig.fellowLeadMinutes));
+      leadIndex = Math.max(0, QUICK_LEAD_STEPS.findIndex((step) => step === currentConfig.meetingLeadMinutes));
       muteAfterIndex = Math.max(0, QUICK_MUTE_AFTER_HOURS.findIndex((hour) => hour === currentConfig.muteAfterHour));
       await saveConfig(currentConfig);
       if (refreshDnd) {
@@ -1164,12 +1076,12 @@ async function showSoundsDashboard(ctx: any, config: SoundConfig, meetingActive:
           await persistConfig({ ...currentConfig, enabled: !currentConfig.enabled });
           return;
         case "dnd": {
-          const next = !(currentConfig.dndEnabled || currentConfig.fellowDndEnabled || currentConfig.nightMuteEnabled);
-          await persistConfig({ ...currentConfig, dndEnabled: next, fellowDndEnabled: next, nightMuteEnabled: next }, true);
+          const next = !(currentConfig.dndEnabled || currentConfig.meetingDndEnabled || currentConfig.nightMuteEnabled);
+          await persistConfig({ ...currentConfig, dndEnabled: next, meetingDndEnabled: next, nightMuteEnabled: next }, true);
           return;
         }
-        case "fellowDnd":
-          await persistConfig({ ...currentConfig, fellowDndEnabled: !currentConfig.fellowDndEnabled }, true);
+        case "meetingDnd":
+          await persistConfig({ ...currentConfig, meetingDndEnabled: !currentConfig.meetingDndEnabled }, true);
           return;
         case "processDnd":
           await persistConfig({ ...currentConfig, dndEnabled: !currentConfig.dndEnabled }, true);
@@ -1199,8 +1111,8 @@ async function showSoundsDashboard(ctx: any, config: SoundConfig, meetingActive:
         }
         case "lead": {
           if (!direction) return;
-          const nextLead = stepIndex(QUICK_LEAD_STEPS, currentConfig.fellowLeadMinutes, direction);
-          await persistConfig({ ...currentConfig, fellowLeadMinutes: nextLead }, true);
+          const nextLead = stepIndex(QUICK_LEAD_STEPS, currentConfig.meetingLeadMinutes, direction);
+          await persistConfig({ ...currentConfig, meetingLeadMinutes: nextLead }, true);
           return;
         }
         case "muteAfter": {
@@ -1300,19 +1212,19 @@ async function showSoundsDashboard(ctx: any, config: SoundConfig, meetingActive:
         const items = QUICK_LEAD_STEPS.map((step) => ({
           value: String(step),
           label: `${step}m`,
-          description: step === currentConfig.fellowLeadMinutes ? "Current meeting buffer" : "Mute this many minutes before and after calendar meetings",
+          description: step === currentConfig.meetingLeadMinutes ? "Current meeting buffer" : "Mute this many minutes before and after calendar meetings",
         }));
         selectList = new SelectList(items, Math.min(items.length, MAX_SOUNDS_MENU_VISIBLE), listTheme);
-        leadIndex = Math.max(0, QUICK_LEAD_STEPS.findIndex((step) => step === currentConfig.fellowLeadMinutes));
+        leadIndex = Math.max(0, QUICK_LEAD_STEPS.findIndex((step) => step === currentConfig.meetingLeadMinutes));
         selectList.setSelectedIndex(leadIndex);
         selectList.onSelectionChange = (item) => {
           const index = items.findIndex((candidate) => candidate.value === item.value);
           if (index >= 0) leadIndex = index;
         };
         selectList.onSelect = () => {
-          const value = QUICK_LEAD_STEPS[leadIndex] ?? currentConfig.fellowLeadMinutes;
+          const value = QUICK_LEAD_STEPS[leadIndex] ?? currentConfig.meetingLeadMinutes;
           void (async () => {
-            await persistConfig({ ...currentConfig, fellowLeadMinutes: value }, true);
+            await persistConfig({ ...currentConfig, meetingLeadMinutes: value }, true);
             view = "main";
             rebuildList();
             tui.requestRender();
